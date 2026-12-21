@@ -1,183 +1,288 @@
+// Nokia-style classic Snake for the terminal.
+// Build with `make` (or see README.md).
+
+#include <algorithm>
+#include <chrono>
+#include <clocale>
+#include <csignal>
+#include <cstdio>
 #include <cstdlib>
-#include <ctime>
-#include <iostream>
+#include <cstring>
+
 #include <ncurses.h>
 #include <unistd.h>
 
-using namespace std;
+#include "game.hpp"
+#include "ui.hpp"
 
-bool gameOver;
-const int width = 30;
-const int height = 8;
-int x, y, foodX, foodY, score;
-int tailX[100], tailY[100];
-int nTail;
+namespace {
 
-enum eDirection { STOP = 0, LEFT, RIGHT, UP, DOWN };
-eDirection dir;
+using snake::Direction;
+using snake::Game;
+using snake::Renderer;
+using snake::State;
 
-void setup() {
-  gameOver = false;
-  dir = STOP;
-  x = width / 2;
-  y = height / 2;
-  srand(time(0)); // Seed the random number generator
-  foodX = rand() % width;
-  foodY = rand() % height;
-  score = 0;
+constexpr int kIdlePollMs = 100;
+constexpr int kMaxInputWaitMs = 1000;
 
-  // Initialize ncurses
-  initscr();
-  cbreak();
-  noecho();
-  keypad(stdscr, TRUE);
-  nodelay(stdscr, TRUE);
-  curs_set(0);
-  timeout(100); // Add explicit timeout setting
+volatile std::sig_atomic_t gInterrupted = 0;
+
+void handleSignal(int) { gInterrupted = 1; }
+
+// ncurses draws into the terminal it was started from. If stdin/stdout are
+// pipes or the terminal type is unusable, explain how to play instead of
+// failing with a raw ncurses error.
+bool hasInteractiveTerminal() {
+  if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+    std::fprintf(stderr,
+                 "snake must be played directly in your own terminal.\n"
+                 "Open Terminal / iTerm2 (or your IDE terminal), cd to this "
+                 "folder and run: ./snake\n");
+    return false;
+  }
+
+  const char *term = std::getenv("TERM");
+  if (!term || !*term || std::strcmp(term, "dumb") == 0) {
+    std::fprintf(stderr,
+                 "snake needs a real terminal (TERM is '%s').\n"
+                 "Run ./snake from Terminal.app, iTerm2, or another terminal "
+                 "emulator.\n",
+                 term ? term : "");
+    return false;
+  }
+
+  return true;
 }
 
-void draw() {
-  clear();
+long long nowMs() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
+      .count();
+}
 
-  // Draw top border
-  for (int i = 0; i < width + 2; i++)
-    printw("#");
-  printw("\n");
+// ---------------------------------------------------------------------------
+// Key mapping
+// ---------------------------------------------------------------------------
 
-  // Draw sides and game area
-  for (int i = 0; i < height; i++) {
-    for (int j = 0; j < width; j++) {
-      if (j == 0)
-        printw("#");
+bool directionForKey(int key, Direction &direction) {
+  switch (key) {
+  case KEY_UP:
+  case 'w':
+  case 'W':
+  case '8':
+    direction = Direction::Up;
+    return true;
+  case KEY_DOWN:
+  case 's':
+  case 'S':
+  case '2':
+    direction = Direction::Down;
+    return true;
+  case KEY_LEFT:
+  case 'a':
+  case 'A':
+  case '4':
+    direction = Direction::Left;
+    return true;
+  case KEY_RIGHT:
+  case 'd':
+  case 'D':
+  case '6':
+    direction = Direction::Right;
+    return true;
+  default:
+    return false;
+  }
+}
 
-      if (i == y && j == x)
-        printw("O");
-      else if (i == foodY && j == foodX)
-        printw("X");
-      else {
-        bool printed = false;
-        for (int k = 0; k < nTail; k++) {
-          if (tailX[k] == j && tailY[k] == i) {
-            printw("o");
-            printed = true;
-            break;
-          }
-        }
-        if (!printed)
-          printw(" ");
+bool isConfirmKey(int key) {
+  return key == '\n' || key == '\r' || key == KEY_ENTER;
+}
+
+bool isPauseKey(int key) {
+  return key == 'p' || key == 'P' || key == ' ' || key == '5';
+}
+
+bool isQuitKey(int key) { return key == 'q' || key == 'Q'; }
+
+bool isBackKey(int key) { return key == 27; }
+
+void registerArrowSequences() {
+#ifdef NCURSES_VERSION
+  // Accept both normal-mode CSI arrows and application-mode SS3 arrows.
+  define_key("\033[A", KEY_UP);
+  define_key("\033[B", KEY_DOWN);
+  define_key("\033[C", KEY_RIGHT);
+  define_key("\033[D", KEY_LEFT);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Application loop
+// ---------------------------------------------------------------------------
+
+class App {
+public:
+  App() {
+    initscr();
+    cbreak();
+    noecho();
+    keypad(stdscr, TRUE);
+    registerArrowSequences();
+    curs_set(0);
+    set_escdelay(25);
+
+    renderer_.init();
+    game_.loadHighScore();
+  }
+
+  ~App() {
+    endwin();
+    game_.saveHighScore();
+  }
+
+  int run() {
+    long long nextTick = nowMs();
+
+    while (running_ && !gInterrupted) {
+      int rows = 0;
+      int cols = 0;
+      getmaxyx(stdscr, rows, cols);
+
+      if (rows < snake::kMinTerminalRows || cols < snake::kMinTerminalColumns) {
+        showTooSmall(rows, cols);
+        continue;
+      }
+      restoreFromTooSmall(nextTick);
+
+      if (game_.state() == State::Playing && nowMs() >= nextTick) {
+        game_.tick();
+        nextTick = nowMs() + game_.tickIntervalMs();
+        needRender_ = true;
       }
 
-      if (j == width - 1)
-        printw("#");
+      if (needRender_) {
+        renderer_.render(game_, rows, cols);
+        needRender_ = false;
+      }
+
+      timeout(inputWaitMs(nextTick));
+      const int key = getch();
+      if (key == ERR)
+        continue;
+      if (key == KEY_RESIZE) {
+        needRender_ = true;
+        continue;
+      }
+
+      const bool resetTickTimer = handleKey(key);
+      if (resetTickTimer && game_.state() == State::Playing)
+        nextTick = nowMs() + game_.tickIntervalMs();
+      needRender_ = true;
     }
-    printw("\n");
+
+    return 0;
   }
 
-  // Draw bottom border
-  for (int i = 0; i < width + 2; i++)
-    printw("#");
-  printw("\n");
-
-  // Print score
-  printw("Score: %d\n", score);
-  refresh();
-}
-
-void input() {
-  // Add a refresh to ensure the terminal state is updated
-  refresh();
-  
-  int ch = getch();
-  if (ch != ERR) {
-    switch (ch) {
-    case 'a':
-    case KEY_LEFT:
-      if (dir != RIGHT) // Prevent moving directly into yourself
-        dir = LEFT;
-      break;
-    case 'd':
-    case KEY_RIGHT:
-      if (dir != LEFT)
-        dir = RIGHT;
-      break;
-    case 'w':
-    case KEY_UP:
-      if (dir != DOWN)
-        dir = UP;
-      break;
-    case 's':
-    case KEY_DOWN:
-      if (dir != UP)
-        dir = DOWN;
-      break;
-    case 'x':
-    case 'q':
-      gameOver = true;
-      break;
+private:
+  void showTooSmall(int rows, int cols) {
+    if (!tooSmallShown_ || rows != tooSmallRows_ || cols != tooSmallCols_) {
+      renderer_.renderTooSmall(rows, cols);
+      tooSmallShown_ = true;
+      tooSmallRows_ = rows;
+      tooSmallCols_ = cols;
     }
-  }
-}
 
-void logic() {
-  int prevX = tailX[0];
-  int prevY = tailY[0];
-  int prev2X, prev2Y;
-  tailX[0] = x;
-  tailY[0] = y;
-  for (int i = 1; i < nTail; i++) {
-    prev2X = tailX[i];
-    prev2Y = tailY[i];
-    tailX[i] = prevX;
-    tailY[i] = prevY;
-    prevX = prev2X;
-    prevY = prev2Y;
+    timeout(kIdlePollMs);
+    const int key = getch();
+    if (isQuitKey(key) || isBackKey(key))
+      running_ = false;
   }
-  switch (dir) {
-  case LEFT:
-    x--;
-    break;
-  case RIGHT:
-    x++;
-    break;
-  case UP:
-    y--;
-    break;
-  case DOWN:
-    y++;
-    break;
-  default:
-    break;
-  }
-  if (x >= width)
-    x = 0;
-  else if (x < 0)
-    x = width - 1;
 
-  if (y >= height)
-    y = 0;
-  else if (y < 0)
-    y = height - 1;
-  for (int i = 0; i < nTail; i++) {
-    if (tailX[i] == x && tailY[i] == y) {
-      gameOver = true; // Collision with tail
+  void restoreFromTooSmall(long long &nextTick) {
+    if (!tooSmallShown_)
+      return;
+
+    tooSmallShown_ = false;
+    needRender_ = true;
+    if (game_.state() == State::Playing)
+      nextTick = nowMs() + game_.tickIntervalMs();
+  }
+
+  int inputWaitMs(long long nextTick) const {
+    if (game_.state() != State::Playing)
+      return kIdlePollMs;
+
+    const long long remaining = nextTick - nowMs();
+    return static_cast<int>(std::max<long long>(
+        0, std::min<long long>(remaining, kMaxInputWaitMs)));
+  }
+
+  // Returns true when the next movement tick should be delayed.
+  bool handleKey(int key) {
+    switch (game_.state()) {
+    case State::Title:
+      if (isConfirmKey(key)) {
+        game_.start();
+        return true;
+      }
+      if (isQuitKey(key) || isBackKey(key))
+        running_ = false;
+      return false;
+
+    case State::Playing: {
+      Direction direction;
+      if (directionForKey(key, direction))
+        game_.setDirection(direction);
+      else if (isPauseKey(key))
+        game_.pause();
+      else if (isQuitKey(key))
+        running_ = false;
+      return false;
     }
+
+    case State::Paused:
+      if (isPauseKey(key) || isConfirmKey(key)) {
+        game_.resume();
+        return true;
+      }
+      if (isQuitKey(key) || isBackKey(key))
+        running_ = false;
+      return false;
+
+    case State::GameOver:
+    case State::Win:
+      if (isConfirmKey(key) || key == 'r' || key == 'R') {
+        game_.start();
+        return true;
+      }
+      if (isBackKey(key))
+        game_.returnToTitle();
+      else if (isQuitKey(key))
+        running_ = false;
+      return false;
+    }
+
+    return false;
   }
-  if (x == foodX && y == foodY) {
-    score += 10;
-    foodX = rand() % width;
-    foodY = rand() % height;
-    nTail++;
-  }
-}
+
+  Game game_;
+  Renderer renderer_;
+  bool running_ = true;
+  bool needRender_ = true;
+  bool tooSmallShown_ = false;
+  int tooSmallRows_ = -1;
+  int tooSmallCols_ = -1;
+};
+
+} // namespace
 
 int main() {
-  setup();
-  while (!gameOver) {
-    draw();
-    input();
-    logic();
-    usleep(100000); // Sleep for 100ms to control game speed
-  }
-  endwin(); // Clean up ncurses
-  return 0;
+  if (!hasInteractiveTerminal())
+    return 1;
+
+  std::setlocale(LC_ALL, "");
+  std::signal(SIGINT, handleSignal);
+  std::signal(SIGTERM, handleSignal);
+  return App().run();
 }
